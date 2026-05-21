@@ -8,14 +8,17 @@
 const LS_KEY = "ttkb.geminiKey";
 const LS_MODEL = "ttkb.geminiModel";
 const DEFAULT_MODEL = "gemini-2.5-flash";
-const TOP_K = 6;            // chunks sent to the model
-const SNIPPET_LEN = 220;    // characters shown in the source preview
+const TOP_K = 6;            // unique pages sent to the model
+const SNIPPET_LEN = 300;    // characters shown in the source preview
 
 const $ = (sel) => document.querySelector(sel);
+
+const pageKey = (doc, page) => `${doc}|${page}`;
 
 const state = {
   miniSearch: null,
   chunks: new Map(),  // id -> chunk
+  pages: new Map(),   // "doc|page" -> { key, doc, page, text: full page }
   docs: new Map(),    // doc_id -> { title, pages }
   lastSources: [],
 };
@@ -101,6 +104,25 @@ async function loadIndex() {
     });
     state.miniSearch.addAll(allChunks);
 
+    // Build per-page concatenations: chunks are useful for retrieval scoring,
+    // but the LLM needs the whole page so labels and values stay together when
+    // the source PDF is a multi-column table.
+    const chunksByPage = new Map();
+    for (const c of allChunks) {
+      const k = pageKey(c.doc, c.page);
+      let arr = chunksByPage.get(k);
+      if (!arr) { arr = []; chunksByPage.set(k, arr); }
+      arr.push(c);
+    }
+    for (const [k, arr] of chunksByPage) {
+      state.pages.set(k, {
+        key: k,
+        doc: arr[0].doc,
+        page: arr[0].page,
+        text: arr.map((c) => c.text).join("\n\n"),
+      });
+    }
+
     const stats = manifest.documents
       .map((d) => `${docLabel(d.doc)}: ${d.pages} pages`)
       .join(" · ");
@@ -124,19 +146,19 @@ function retrieve(query, useSM, useOH) {
     filter: (r) => docFilter.has(r.doc),
   });
 
-  // De-dupe near-neighbours: keep at most 2 chunks per page
-  const perPage = new Map();
-  const out = [];
+  // Group hits by page; keep the best chunk score per page. Returning the
+  // whole page rather than the best-matching chunk avoids the case where a
+  // spec-table page splits labels (one chunk) from values (the next chunk).
+  const bestPerPage = new Map();
   for (const h of hits) {
-    const key = `${h.doc}:${h.page}`;
-    const count = perPage.get(key) || 0;
-    if (count >= 2) continue;
-    perPage.set(key, count + 1);
-    const chunk = state.chunks.get(h.id);
-    if (chunk) out.push({ ...chunk, score: h.score });
-    if (out.length >= TOP_K) break;
+    const k = pageKey(h.doc, h.page);
+    const prev = bestPerPage.get(k);
+    if (prev === undefined || prev < h.score) bestPerPage.set(k, h.score);
   }
-  return out;
+  return [...bestPerPage.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, TOP_K)
+    .map(([k, score]) => ({ ...state.pages.get(k), score }));
 }
 
 // ---------- Gemini call ----------
@@ -159,6 +181,14 @@ function buildPrompt(question, hits) {
 question using ONLY the source passages below. If the passages don't
 contain the answer, say so honestly — do not invent numbers, torque
 values, or procedures.
+
+Each source is a full manual page. Some pages are multi-column spec
+tables listing several Triumph models side-by-side: labels typically
+appear first, then the values for each model column-by-column in the
+same order the model headers are listed at the top of the page. Match
+labels to values by their position in the sequence, and pick the
+column for the Trident 900 specifically (not Daytona, Trophy, Tiger,
+Thunderbird, Sprint, etc.).
 
 Cite every fact with [n] referring to the numbered source. Multiple
 citations are fine (e.g. [1][3]). Prefer short, scannable answers with
@@ -243,7 +273,7 @@ function renderAnswer(text, sources) {
     const li = document.createElement("li");
     const snippet = s.text.length > SNIPPET_LEN ? s.text.slice(0, SNIPPET_LEN) + "…" : s.text;
     li.innerHTML = `
-      <button data-id="${escapeHtml(s.id)}">
+      <button data-key="${escapeHtml(s.key)}">
         <span class="src-tag">[${i + 1}]</span>
         <span class="src-page">${escapeHtml(docLabel(s.doc))} · p.${s.page}</span>
         <span class="src-snippet">${escapeHtml(snippet)}</span>
@@ -256,12 +286,12 @@ function renderAnswer(text, sources) {
   showCard("empty-state", false);
 }
 
-function showPassage(chunkId) {
-  const c = state.chunks.get(chunkId);
-  if (!c) return;
-  $("#passage-title").textContent = `${docLabel(c.doc)} — page ${c.page}`;
-  $("#passage-meta").textContent = `Passage id: ${c.id}`;
-  $("#passage-body").textContent = c.text;
+function showPassage(key) {
+  const p = state.pages.get(key);
+  if (!p) return;
+  $("#passage-title").textContent = `${docLabel(p.doc)} — page ${p.page}`;
+  $("#passage-meta").textContent = "";
+  $("#passage-body").textContent = p.text;
   showCard("passage-card", true);
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -269,7 +299,7 @@ function showPassage(chunkId) {
 function showPassageByNumber(n) {
   const idx = parseInt(n, 10) - 1;
   const src = state.lastSources[idx];
-  if (src) showPassage(src.id);
+  if (src) showPassage(src.key);
 }
 
 // ---------- ask flow ----------
@@ -378,8 +408,8 @@ function bindEvents() {
     }
   });
   $("#sources").addEventListener("click", (e) => {
-    const t = e.target.closest("button[data-id]");
-    if (t) showPassage(t.dataset.id);
+    const t = e.target.closest("button[data-key]");
+    if (t) showPassage(t.dataset.key);
   });
 }
 
