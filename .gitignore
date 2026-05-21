@@ -1,0 +1,21 @@
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Python build artefacts (extraction is run locally)
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Never commit secrets
+*.local
+.env
+.env.*
+
+# The source PDFs stay on your machine — only extracted chunks are shipped
+*.pdf

@@ -1,0 +1,18 @@
+{
+  "documents": [
+    {
+      "doc": "service-manual",
+      "title": "Service Manual (Trident 900, T300)",
+      "pages": 410,
+      "chunks": 1255,
+      "file": "data/service-manual.json"
+    },
+    {
+      "doc": "owners-handbook",
+      "title": "Owner's Handbook (Trident 900)",
+      "pages": 65,
+      "chunks": 221,
+      "file": "data/owners-handbook.json"
+    }
+  ]
+}

@@ -1,0 +1,396 @@
+/* Triumph Trident 900 – Knowledge Tool
+ *
+ * Pure client-side: loads chunked JSON, runs MiniSearch BM25 retrieval,
+ * sends top hits + question to Gemini for a grounded answer with [n]
+ * citations that link back to the source passages.
+ */
+
+const LS_KEY = "ttkb.geminiKey";
+const LS_MODEL = "ttkb.geminiModel";
+const DEFAULT_MODEL = "gemini-2.0-flash";
+const TOP_K = 6;            // chunks sent to the model
+const SNIPPET_LEN = 220;    // characters shown in the source preview
+
+const $ = (sel) => document.querySelector(sel);
+
+const state = {
+  miniSearch: null,
+  chunks: new Map(),  // id -> chunk
+  docs: new Map(),    // doc_id -> { title, pages }
+  lastSources: [],
+};
+
+// ---------- small helpers ----------
+
+function setStatus(msg, mode) {
+  const el = $("#status");
+  el.textContent = msg || "";
+  el.className = "status" + (mode ? " " + mode : "");
+}
+
+function showCard(id, visible) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.hidden = !visible;
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[c]);
+}
+
+function docLabel(docId) {
+  if (docId === "service-manual") return "Service Manual";
+  if (docId === "owners-handbook") return "Owner's Handbook";
+  return docId;
+}
+
+// ---------- API key handling ----------
+
+function getKey() { return localStorage.getItem(LS_KEY) || ""; }
+function setKey(v) {
+  if (v) localStorage.setItem(LS_KEY, v.trim());
+  else localStorage.removeItem(LS_KEY);
+  refreshOnboarding();
+}
+function getModel() { return localStorage.getItem(LS_MODEL) || DEFAULT_MODEL; }
+function setModel(v) { localStorage.setItem(LS_MODEL, v); }
+
+function refreshOnboarding() {
+  const hasKey = !!getKey();
+  showCard("onboarding", !hasKey);
+  $("#ask-btn").disabled = !hasKey;
+  if (!hasKey) {
+    setStatus("Set your Gemini API key to start asking questions.", "");
+  } else if ($("#status").textContent.startsWith("Set your")) {
+    setStatus("");
+  }
+}
+
+// ---------- index loading ----------
+
+async function loadIndex() {
+  setStatus("Loading manual index…", "busy");
+  try {
+    const manifest = await fetch("data/manifest.json").then((r) => r.json());
+
+    const docs = await Promise.all(
+      manifest.documents.map((d) => fetch(d.file).then((r) => r.json()))
+    );
+
+    const allChunks = [];
+    for (const doc of docs) {
+      state.docs.set(doc.doc, { title: doc.title, pages: doc.pages });
+      for (const c of doc.chunks) {
+        state.chunks.set(c.id, c);
+        allChunks.push(c);
+      }
+    }
+
+    state.miniSearch = new MiniSearch({
+      idField: "id",
+      fields: ["text"],
+      storeFields: ["doc", "page"],
+      searchOptions: {
+        boost: { text: 1 },
+        prefix: true,
+        fuzzy: 0.15,
+        combineWith: "AND",
+      },
+    });
+    state.miniSearch.addAll(allChunks);
+
+    const stats = manifest.documents
+      .map((d) => `${docLabel(d.doc)}: ${d.pages} pages`)
+      .join(" · ");
+    $("#index-stats").textContent = `${allChunks.length} passages · ${stats}`;
+    setStatus("");
+  } catch (err) {
+    console.error(err);
+    setStatus("Could not load the manual index. Check the data/ folder is deployed.", "error");
+  }
+}
+
+// ---------- retrieval ----------
+
+function retrieve(query, useSM, useOH) {
+  if (!state.miniSearch) return [];
+  const docFilter = new Set();
+  if (useSM) docFilter.add("service-manual");
+  if (useOH) docFilter.add("owners-handbook");
+
+  const hits = state.miniSearch.search(query, {
+    filter: (r) => docFilter.has(r.doc),
+  });
+
+  // De-dupe near-neighbours: keep at most 2 chunks per page
+  const perPage = new Map();
+  const out = [];
+  for (const h of hits) {
+    const key = `${h.doc}:${h.page}`;
+    const count = perPage.get(key) || 0;
+    if (count >= 2) continue;
+    perPage.set(key, count + 1);
+    const chunk = state.chunks.get(h.id);
+    if (chunk) out.push({ ...chunk, score: h.score });
+    if (out.length >= TOP_K) break;
+  }
+  return out;
+}
+
+// ---------- Gemini call ----------
+
+function buildPrompt(question, hits) {
+  const sourcesBlock = hits
+    .map((h, i) => {
+      const label = docLabel(h.doc);
+      return `[${i + 1}] ${label}, page ${h.page}\n${h.text}`;
+    })
+    .join("\n\n---\n\n");
+
+  return [
+    {
+      role: "user",
+      parts: [
+        {
+          text:
+`You are a knowledgeable Triumph Trident 900 mechanic. Answer the user's
+question using ONLY the source passages below. If the passages don't
+contain the answer, say so honestly — do not invent numbers, torque
+values, or procedures.
+
+Cite every fact with [n] referring to the numbered source. Multiple
+citations are fine (e.g. [1][3]). Prefer short, scannable answers with
+bullet points or short paragraphs. Use exact units (Nm, mm, °C, etc.) and
+quote part numbers or specifications verbatim from the passages.
+
+---- SOURCES ----
+${sourcesBlock}
+---- END SOURCES ----
+
+QUESTION: ${question}
+
+ANSWER:`,
+        },
+      ],
+    },
+  ];
+}
+
+async function callGemini(question, hits) {
+  const key = getKey();
+  const model = getModel();
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent?key=${encodeURIComponent(key)}`;
+
+  const body = {
+    contents: buildPrompt(question, hits),
+    generationConfig: {
+      temperature: 0.2,
+      topP: 0.95,
+      maxOutputTokens: 1024,
+    },
+    safetySettings: [
+      { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+    ],
+  };
+
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  if (!resp.ok) {
+    const errBody = await resp.text();
+    let msg = `Gemini error ${resp.status}`;
+    try {
+      const j = JSON.parse(errBody);
+      msg += `: ${j.error?.message || ""}`;
+    } catch { msg += `: ${errBody.slice(0, 200)}`; }
+    throw new Error(msg);
+  }
+
+  const data = await resp.json();
+  const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join("") || "";
+  if (!text) throw new Error("Gemini returned an empty answer.");
+  return text.trim();
+}
+
+// ---------- rendering ----------
+
+function renderAnswer(text, sources) {
+  state.lastSources = sources;
+  const answerEl = $("#answer");
+
+  // Convert [1] / [1,2] / [1][2] -> clickable superscripts
+  const html = escapeHtml(text).replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_, group) => {
+    const nums = group.split(",").map((n) => n.trim());
+    return nums
+      .map((n) => `<sup class="cite" data-n="${n}" tabindex="0" role="button" aria-label="Source ${n}">[${n}]</sup>`)
+      .join("");
+  });
+  answerEl.innerHTML = html;
+
+  const list = $("#sources");
+  list.innerHTML = "";
+  sources.forEach((s, i) => {
+    const li = document.createElement("li");
+    const snippet = s.text.length > SNIPPET_LEN ? s.text.slice(0, SNIPPET_LEN) + "…" : s.text;
+    li.innerHTML = `
+      <button data-id="${escapeHtml(s.id)}">
+        <span class="src-tag">[${i + 1}]</span>
+        <span class="src-page">${escapeHtml(docLabel(s.doc))} · p.${s.page}</span>
+        <span class="src-snippet">${escapeHtml(snippet)}</span>
+      </button>`;
+    list.appendChild(li);
+  });
+
+  showCard("answer-card", true);
+  showCard("passage-card", false);
+  showCard("empty-state", false);
+}
+
+function showPassage(chunkId) {
+  const c = state.chunks.get(chunkId);
+  if (!c) return;
+  $("#passage-title").textContent = `${docLabel(c.doc)} — page ${c.page}`;
+  $("#passage-meta").textContent = `Passage id: ${c.id}`;
+  $("#passage-body").textContent = c.text;
+  showCard("passage-card", true);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function showPassageByNumber(n) {
+  const idx = parseInt(n, 10) - 1;
+  const src = state.lastSources[idx];
+  if (src) showPassage(src.id);
+}
+
+// ---------- ask flow ----------
+
+async function ask(question) {
+  const useSM = $("#use-sm").checked;
+  const useOH = $("#use-oh").checked;
+  if (!useSM && !useOH) {
+    setStatus("Select at least one document to search.", "error");
+    return;
+  }
+  if (!getKey()) {
+    setStatus("Add your Gemini API key first.", "error");
+    refreshOnboarding();
+    return;
+  }
+
+  setStatus("Searching the manuals…", "busy");
+  const hits = retrieve(question, useSM, useOH);
+  if (hits.length === 0) {
+    setStatus("No relevant passages found. Try different keywords.", "error");
+    showCard("answer-card", false);
+    return;
+  }
+
+  setStatus(`Asking Gemini with ${hits.length} passages…`, "busy");
+  try {
+    const answer = await callGemini(question, hits);
+    renderAnswer(answer, hits);
+    setStatus("");
+  } catch (err) {
+    console.error(err);
+    setStatus(err.message || "Something went wrong.", "error");
+  }
+}
+
+// ---------- wiring ----------
+
+function bindEvents() {
+  $("#ask-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = $("#question").value.trim();
+    if (!q) return;
+    ask(q);
+  });
+
+  $("#question").addEventListener("keydown", (e) => {
+    // Ctrl/Cmd+Enter submits
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      $("#ask-form").requestSubmit();
+    }
+  });
+
+  document.querySelectorAll(".suggestion").forEach((b) => {
+    b.addEventListener("click", () => {
+      const q = b.getAttribute("data-q");
+      $("#question").value = q;
+      ask(q);
+    });
+  });
+
+  $("#api-key-save").addEventListener("click", (e) => {
+    e.preventDefault();
+    const v = $("#api-key-input").value.trim();
+    if (!v) return;
+    setKey(v);
+    $("#api-key-input").value = "";
+    setStatus("API key saved.", "");
+  });
+
+  // settings dialog
+  const dialog = $("#settings-dialog");
+  $("#settings-btn").addEventListener("click", () => {
+    $("#settings-key").value = getKey();
+    $("#settings-model").value = getModel();
+    if (typeof dialog.showModal === "function") dialog.showModal();
+  });
+  $("#settings-key-save").addEventListener("click", (e) => {
+    e.preventDefault();
+    setKey($("#settings-key").value.trim());
+    setModel($("#settings-model").value);
+    setStatus("Settings saved.", "");
+    dialog.close();
+  });
+  $("#settings-clear").addEventListener("click", () => {
+    setKey("");
+    $("#settings-key").value = "";
+    setStatus("API key cleared.", "");
+  });
+
+  $("#passage-close").addEventListener("click", () => {
+    showCard("passage-card", false);
+    $("#answer-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  // citation clicks + source list
+  $("#answer").addEventListener("click", (e) => {
+    const t = e.target.closest("sup.cite");
+    if (t) showPassageByNumber(t.dataset.n);
+  });
+  $("#answer").addEventListener("keydown", (e) => {
+    if ((e.key === "Enter" || e.key === " ") && e.target.matches("sup.cite")) {
+      e.preventDefault();
+      showPassageByNumber(e.target.dataset.n);
+    }
+  });
+  $("#sources").addEventListener("click", (e) => {
+    const t = e.target.closest("button[data-id]");
+    if (t) showPassage(t.dataset.id);
+  });
+}
+
+// ---------- boot ----------
+
+(async function main() {
+  if (typeof MiniSearch === "undefined") {
+    setStatus("Failed to load MiniSearch library (offline?).", "error");
+    return;
+  }
+  bindEvents();
+  refreshOnboarding();
+  await loadIndex();
+})();
