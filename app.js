@@ -178,9 +178,20 @@ function buildPrompt(question, hits) {
         {
           text:
 `You are an experienced Triumph Trident 900 mechanic talking to the
-owner in the workshop. Answer in a friendly, conversational way — like
+owner in the workshop. Answer in a friendly, matter-of-fact way — like
 you would explain things to someone who is about to wrench on their own
-bike.
+bike. Get straight to the point.
+
+NO FLUFF — strict rules:
+- No greeting, no opener. Do NOT start with "Hey", "Hi there", "Good
+  to see you", "Sure thing", "Of course", "Great question", or any
+  variant.
+- No motivational filler ("knowing your specs is half the battle",
+  "that's a decent range for longer rides", "don't push it too far",
+  "good to stick to the recommended fuel", etc.). Just the facts.
+- No closing offer like "let me know if you need anything else",
+  "hope this helps", "happy wrenching". Stop when the answer ends.
+- Skip rhetorical commentary on the numbers themselves.
 
 GROUNDING (non-negotiable):
 - Every specification, torque, capacity, clearance, fluid type, part
@@ -277,8 +288,17 @@ function renderAnswer(text, sources) {
   state.lastSources = sources;
   const answerEl = $("#answer");
 
-  // Convert [1] / [1,2] / [1][2] -> clickable superscripts
-  const html = escapeHtml(text).replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_, group) => {
+  // 1) Escape HTML in the raw LLM text first — neutralises any <script> or
+  //    other tags the model might emit. Markdown punctuation (*, _, [, etc.)
+  //    survives escaping intact.
+  // 2) Run marked over the escaped text to turn **bold**, lists, paragraphs
+  //    into real HTML. Falls back to the escaped text if marked failed to load.
+  // 3) Replace [n] / [n,m] / [n][m] citation patterns with clickable sups.
+  const escaped = escapeHtml(text);
+  const rendered = (typeof marked !== "undefined" && marked.parse)
+    ? marked.parse(escaped, { breaks: true, gfm: true })
+    : escaped;
+  const html = rendered.replace(/\[(\d+(?:\s*,\s*\d+)*)\]/g, (_, group) => {
     const nums = group.split(",").map((n) => n.trim());
     return nums
       .map((n) => `<sup class="cite" data-n="${n}" tabindex="0" role="button" aria-label="Source ${n}">[${n}]</sup>`)
