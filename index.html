@@ -43,7 +43,7 @@
         <input id="api-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="AI…" />
         <button id="api-key-save" class="primary">Save</button>
       </div>
-      <p class="hint">The free tier (gemini-2.0-flash) is more than enough for personal use.</p>
+      <p class="hint">Free tier (gemini-2.5-flash) is more than enough for personal use.</p>
     </section>
 
     <section class="search">
@@ -105,9 +105,10 @@
 
       <label class="field-label" for="settings-model">Model</label>
       <select id="settings-model">
-        <option value="gemini-2.0-flash">gemini-2.0-flash (recommended, fast &amp; free)</option>
-        <option value="gemini-2.5-flash">gemini-2.5-flash (newer, slightly slower)</option>
-        <option value="gemini-1.5-flash">gemini-1.5-flash (legacy)</option>
+        <option value="gemini-2.5-flash">gemini-2.5-flash (recommended, free tier)</option>
+        <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (most generous quota)</option>
+        <option value="gemini-2.0-flash-lite">gemini-2.0-flash-lite (legacy free)</option>
+        <option value="gemini-2.0-flash">gemini-2.0-flash (paid tier only)</option>
       </select>
 
       <div class="settings-actions">

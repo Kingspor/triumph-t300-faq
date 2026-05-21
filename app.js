@@ -7,7 +7,7 @@
 
 const LS_KEY = "ttkb.geminiKey";
 const LS_MODEL = "ttkb.geminiModel";
-const DEFAULT_MODEL = "gemini-2.0-flash";
+const DEFAULT_MODEL = "gemini-2.5-flash";
 const TOP_K = 6;            // chunks sent to the model
 const SNIPPET_LEN = 220;    // characters shown in the source preview
 

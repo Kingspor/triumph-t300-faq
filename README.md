@@ -62,9 +62,9 @@ of `data/*.json` requires a server.)
    hit *Save*. It is stored only in your browser's `localStorage`. Clear it
    any time from the ⚙️ Settings dialog.
 
-The default model is `gemini-2.0-flash`, which is free at typical personal
-usage (15 RPM at time of writing). You can switch to another flash model in
-Settings.
+The default model is `gemini-2.5-flash`, which is on Google's free tier at
+the time of writing. You can switch to another flash model in Settings —
+`gemini-2.5-flash-lite` has the most generous quota if you hit limits.
 
 ## Updating the source data
 
